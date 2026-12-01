@@ -14,6 +14,7 @@ app falls back to the browser's print dialog.
 
 from __future__ import annotations
 
+import logging
 import os
 
 try:  # pywin32 is only installed on Windows
@@ -33,6 +34,9 @@ PHYSICALOFFSETX, PHYSICALOFFSETY = 112, 113
 MAX_RENDER_DPI = 400  # enough for any label printer; larger is stretched by the driver
 PHYSICALWIDTH, PHYSICALHEIGHT = 110, 111
 DM_SCALE = 0x10
+DM_ORIENTATION, DM_PAPERSIZE = 0x1, 0x2
+DMPAPER_A4, DMORIENT_PORTRAIT = 9, 1
+log = logging.getLogger("label_maker")
 DM_OUT_BUFFER, DM_IN_PROMPT, DM_IN_BUFFER = 2, 4, 8
 IDOK = 1
 
@@ -61,14 +65,25 @@ class PrintCancelled(PrintError):
     pass
 
 
-def job_devmode(printer: str, prompt: bool = False):
-    """The printer's own settings (paper size, orientation) with scaling forced to 100%.
+def is_a4(width_mm: float, height_mm: float) -> bool:
+    return abs(width_mm - 210) < 1.5 and abs(height_mm - 297) < 1.5
 
-    With `prompt`, the printer's own "Printing preferences" window opens first so
-    the settings can be checked; Cancel raises PrintCancelled."""
+
+def job_devmode(printer: str, prompt: bool = False, a4: bool = False):
+    """The printer's own settings with scaling forced to 100%.
+
+    Label printers keep their own paper size and orientation (their rolls are
+    often loaded sideways). A4 jobs also request portrait A4 paper, because office
+    drivers set to Letter shrink an A4 page to fit. With `prompt`, the printer's
+    own "Printing preferences" window opens first (already showing A4 for A4
+    jobs) so the settings can be checked; Cancel raises PrintCancelled."""
     handle = win32print.OpenPrinter(printer)
     try:
         devmode = win32print.GetPrinter(handle, 2)["pDevMode"]
+        if devmode is not None and a4:
+            devmode.PaperSize = DMPAPER_A4
+            devmode.Orientation = DMORIENT_PORTRAIT
+            devmode.Fields = devmode.Fields | DM_PAPERSIZE | DM_ORIENTATION
         if devmode is not None and prompt:
             # Own the window by the foreground window (the browser) so it shows on top.
             parent = win32gui.GetForegroundWindow() or 0
@@ -86,10 +101,10 @@ def job_devmode(printer: str, prompt: bool = False):
     return devmode
 
 
-def printer_dc(printer: str, prompt: bool = False):
+def printer_dc(printer: str, prompt: bool = False, a4: bool = False):
     """A device context for the job; falls back to plain driver defaults on driver errors."""
     try:
-        devmode = job_devmode(printer, prompt)
+        devmode = job_devmode(printer, prompt, a4)
         if devmode is not None:
             return win32ui.CreateDCFromHandle(win32gui.CreateDC("WINSPOOL", printer, devmode))
     except PrintCancelled:
@@ -124,7 +139,10 @@ def print_pdf(pdf_bytes: bytes, printer: str, job_name: str = "Label", prompt: b
     import pypdfium2 as pdfium
 
     document = pdfium.PdfDocument(pdf_bytes)
-    dc = printer_dc(printer, prompt)
+    first = document[0]
+    a4 = is_a4(*(v / 72 * 25.4 for v in first.get_size()))
+    first.close()
+    dc = printer_dc(printer, prompt, a4)
     try:
         dpi_x = dc.GetDeviceCaps(LOGPIXELSX)
         dpi_y = dc.GetDeviceCaps(LOGPIXELSY)
@@ -132,6 +150,15 @@ def print_pdf(pdf_bytes: bytes, printer: str, job_name: str = "Label", prompt: b
         offset_y = dc.GetDeviceCaps(PHYSICALOFFSETY)
         media_w = dc.GetDeviceCaps(PHYSICALWIDTH)
         media_h = dc.GetDeviceCaps(PHYSICALHEIGHT)
+        media_mm = (round(media_w / dpi_x * 25.4, 1), round(media_h / dpi_y * 25.4, 1)) if dpi_x and dpi_y else (0, 0)
+        log.info("printer %s: paper %sx%s mm, %sx%s dpi, unprintable margin %.1fx%.1f mm, a4=%s",
+                 printer, media_mm[0], media_mm[1], dpi_x, dpi_y,
+                 offset_x / dpi_x * 25.4 if dpi_x else 0, offset_y / dpi_y * 25.4 if dpi_y else 0, a4)
+        if a4 and media_w and media_h and not is_a4(*media_mm) and not is_a4(media_mm[1], media_mm[0]):
+            raise PrintError(
+                f"המדפסת \"{printer}\" מוגדרת לנייר {media_mm[0]:g}×{media_mm[1]:g} מ״מ ולא A4, "
+                "ולכן הדף היה מוקטן. יש לבחור A4 בהגדרות המדפסת."
+            )
         render_scale = min(max(dpi_x, dpi_y), MAX_RENDER_DPI) / 72
         dc.StartDoc(job_name)
         pages = 0

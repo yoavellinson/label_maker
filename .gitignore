@@ -4,3 +4,4 @@ grid/backups/
 grid/labels_db.json
 grid/labels_db.tmp
 logs/
+training/work/

@@ -330,6 +330,7 @@ class DirectPrintTests(unittest.TestCase):
         win32ui.CreateDCFromHandle.side_effect = lambda handle: FakeDC(log)
         win32gui = mock.Mock()
         win32gui.CreateDC.side_effect = lambda driver, name, mode: log.append(("devmode", name, mode.Scale, mode.Fields)) or 1
+        self.devmode = devmode
         image_win = mock.Mock(Dib=FakeDib)
         patches = [
             mock.patch.object(printing, "win32gui", win32gui),
@@ -384,6 +385,31 @@ class DirectPrintTests(unittest.TestCase):
         with mock.patch.object(printing, "print_pdf", side_effect=printing.PrintCancelled("x")):
             self.assertTrue(client.post("/api/print-direct", json={"product": BASE, "format": "preprinted"}).get_json()["cancelled"])
         client.post("/api/settings", json={"printers": {}, "print_prompt": True})
+
+    def a4_sheet_pdf(self):
+        pdf, _, _ = sheet.sheet_pdf(BASE, sheet.merged_layout({}), None, count=12)
+        return pdf
+
+    def test_a4_job_requests_a4_paper_and_prints_actual_size(self):
+        draws = self.draws_on_media(self.a4_sheet_pdf(), (210, 297))
+        self.assertEqual(self.devmode.PaperSize, printing.DMPAPER_A4)
+        self.assertTrue(self.devmode.Fields & printing.DM_PAPERSIZE)
+        x0, y0, x1, y1 = draws[0][1]
+        self.assertEqual((x1 - x0, y1 - y0), (round(210 / 25.4 * 300), round(297 / 25.4 * 300)))
+
+    def test_a4_job_on_letter_paper_is_refused_not_shrunk(self):
+        log = self.fake_windows()
+        FakeDC.media_mm = (215.9, 279.4)
+        self.addCleanup(setattr, FakeDC, "media_mm", (100, 100))
+        with self.assertRaises(printing.PrintError) as caught:
+            printing.print_pdf(self.a4_sheet_pdf(), "Office A4")
+        self.assertIn("A4", str(caught.exception))
+        self.assertFalse(any(entry[0] in ("draw", "doc") for entry in log))
+
+    def test_label_jobs_keep_printer_paper_settings(self):
+        pdf = core.label_pdf(core.compose(BASE, DAILY, LAYOUT), core.merged_calibration({}))
+        self.draws_on_media(pdf, (100, 100))
+        self.assertFalse(self.devmode.Fields & printing.DM_PAPERSIZE)
 
     def draws_on_media(self, pdf, media_mm):
         log = self.fake_windows()

@@ -172,7 +172,7 @@
       <div id="dateGroup">
         <span class="group-label">תאריך קלייה</span>
         <div class="date-row">
-          <input id="date" type="text" inputmode="numeric" placeholder="ריק = בכתב יד">
+          <input id="date" type="text" inputmode="numeric" placeholder="ריק = בכתב יד" autocomplete="off">
           <button class="btn secondary" id="today">היום</button>
         </div>
       </div>
@@ -191,11 +191,11 @@
           <input id="start" type="number" min="1" max="12" value="1" style="width:64px">
         </div>
       </div>
-      <div>
+      <div id="copiesGroup">
         <span class="group-label" id="copiesLabel">עותקים</span>
         <div class="seg copies">
           <button id="copiesMinus" aria-label="פחות">−</button>
-          <input id="copies" type="number" min="1" max="500" value="1">
+          <input id="copies" type="number" min="1" max="500" value="1" autocomplete="off">
           <button id="copiesPlus" aria-label="יותר">+</button>
         </div>
       </div>
@@ -279,6 +279,7 @@ let data = null;          // /api/state
 let current = null;       // product being edited (may be unsaved)
 let savedCopy = null;     // JSON of the stored version, for dirty detection
 let daily = {date: todayText(), weight: "1"};
+let autoDate = daily.date;   // the date filled in automatically; rolls over at midnight
 // "preprinted" = רגילה (100x100 preprinted), "full" = צרה (50x100 colour),
 // "surprise" = הפתעה (50x100 colour, "הפתעה!" instead of date and weight)
 let labelFormat = "preprinted";
@@ -318,7 +319,6 @@ function persist() {
     weight: daily.weight,
     format: labelFormat,
     surpriseKind,
-    copies: $("#copies").value,
   }));
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c])); }
@@ -345,12 +345,19 @@ function confirmDiscard() {
   return !current || !isDirty() || confirm("יש שינויים שלא נשמרו בקפה הנוכחי. להמשיך בלי לשמור?");
 }
 
+// The label count always starts at 1; it is raised by hand when more are needed.
+function resetCopies() {
+  $("#copies").value = 1;
+  if (isSheet()) schedulePreview();
+}
+
 function selectProduct(id, {force = false} = {}) {
   if (!force && !confirmDiscard()) return;
   const stored = data.products.find((p) => p.id === id);
   if (!stored) return;
   current = {...stored};
   savedCopy = productKey(stored);
+  resetCopies();
   fillForm();
 }
 
@@ -358,6 +365,7 @@ function newProduct() {
   if (!confirmDiscard()) return;
   current = {...data.empty_product, page: current?.page || data.empty_product.page};
   savedCopy = null;
+  resetCopies();
   fillForm();
   $("#f_title").focus();
 }
@@ -455,6 +463,7 @@ function setWeight(value) {
 
 function setFormat(value, {resetWeight = false} = {}) {
   const wasSheet = isSheet();
+  const previousFormat = labelFormat;
   labelFormat = ["full", "surprise", "sheet"].includes(value) ? value : "preprinted";
   if (labelFormat === "surprise" || labelFormat === "sheet") surpriseKind = labelFormat;
   const topButton = labelFormat === "sheet" ? "surprise" : labelFormat;
@@ -466,7 +475,7 @@ function setFormat(value, {resetWeight = false} = {}) {
   $("#startGroup").hidden = !isSheet();
   $("#copiesLabel").textContent = isSheet() ? "מספר דפים (12 בכל דף)" : "עותקים";
   if (data) $("#start").max = perSheet();
-  if (isSheet() !== wasSheet) $("#copies").value = 1;  // one sheet / one label by default
+  if (labelFormat !== previousFormat) resetCopies();  // always start from one label / one sheet
   if (data) updatePrintTarget();
   if (resetWeight && DEFAULT_WEIGHT[labelFormat]) setWeight(DEFAULT_WEIGHT[labelFormat]);
   if (designer) renderDesigner();
@@ -529,6 +538,7 @@ async function printLabel({withBackground = false, download = false, outlines = 
         product: current, daily, copies, outlines, ...settingsPayload(),
       })});
       toast(result.cancelled ? "ההדפסה בוטלה" : `נשלח להדפסה: ${result.printer}`);
+      if (!result.cancelled && !outlines) resetCopies();
     } catch (e) {
       toast(e.message, true);
     } finally {
@@ -552,6 +562,7 @@ async function printLabel({withBackground = false, download = false, outlines = 
     frame.src = url;
     frame.onload = () => { frame.contentWindow.focus(); frame.contentWindow.print(); };
     document.body.appendChild(frame);
+    if (!outlines) resetCopies();
     setTimeout(() => { frame.remove(); URL.revokeObjectURL(url); }, 120000);
   } catch (e) {
     toast(e.message, true);
@@ -853,7 +864,23 @@ $("#saveAsNew").addEventListener("click", () => saveProduct(true));
 $("#revert").addEventListener("click", () => current.id && selectProduct(current.id, {force: true}));
 $("#delete").addEventListener("click", deleteProduct);
 $("#date").addEventListener("input", () => { daily.date = $("#date").value; schedulePreview(); });
-$("#today").addEventListener("click", () => { $("#date").value = daily.date = todayText(); schedulePreview(); });
+$("#today").addEventListener("click", () => { $("#date").value = daily.date = autoDate = todayText(); schedulePreview(); });
+
+// A tab left open overnight moves to the new day by itself, unless a date was typed by hand.
+function rollDateOver() {
+  const today = todayText();
+  if (today === autoDate) return;
+  if (daily.date === autoDate) {
+    $("#date").value = daily.date = today;
+    schedulePreview();
+  }
+  autoDate = today;
+}
+setInterval(rollDateOver, 60 * 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) rollDateOver(); });
+window.addEventListener("focus", rollDateOver);
+// A page brought back from the browser's cache (no real reload) gets today's date and one label.
+window.addEventListener("pageshow", (event) => { if (event.persisted) { rollDateOver(); resetCopies(); } });
 for (const b of document.querySelectorAll("[data-format]")) b.addEventListener("click", () => {
   setFormat(b.dataset.format === "surprise" ? surpriseKind : b.dataset.format, {resetWeight: true});
   persist();
@@ -887,7 +914,7 @@ async function init() {
   updatePrintTarget();
   const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
   $("#date").value = daily.date;
-  $("#copies").value = saved.copies || 1;
+  resetCopies();
   setWeight(saved.weight || "1");
   surpriseKind = saved.surpriseKind === "sheet" ? "sheet" : "surprise";
   setFormat(saved.format || "preprinted");
